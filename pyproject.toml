@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "langchain_course"
+version = "0.1.0"
+description = "Unified Automation Test Framework for UE IPv4 and IPv6"
+authors = [
+    {name = "GZ Team"}
+]
+requires-python = ">=3.10"
+
+dependencies = [
+    "TestLink-API-Python-client==0.8.1",
+    "paramiko==3.5.1",
+    "pyshark==0.6",
+    "scp==0.15.0",
+    "urllib3==2.2.1",
+    "pytest==8.2.1",
+    "pytest-xdist==3.6.1",
+    "pytest-metadata==3.1.1",
+    "pexpect==4.9.0",
+    "requests>=2.31.0",
+    "langchain>=0.0.27",
+    "python-dotenv>=1.0.1",
+    "openai>=2.2.0",
+    "langchain-openai>=0.3.35",
+    "langchain-community==0.4.1",
+    "dashscope>=1.25.15",
+    "xlsxwriter>=3.2.9",
+    "langchain-tavily>=0.2.18",
+    "langgraph-checkpoint-sqlite>=3.0.3",
+    "langgraph-cli[inmem]>=0.4.24",
+    "openpyxl>=3.1.5",
+    "pandas>=2.3.3",
+]
+
+# 包发现配置 (对应 setup.py 里的 find_packages)
+# setuptools 的特定配置，需要放在 tool.setuptools 下
+[tool.setuptools.packages.find]
+where = ["."]
+
+include = ["UE_IPv4*", "UE_IPv6*"]
+
+exclude = ["*.pyc", "__pycache__", "*.md", "*.sh", "*.log"]
+

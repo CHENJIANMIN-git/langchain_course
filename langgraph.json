@@ -1,0 +1,7 @@
+{
+    "dependencies": ["."],
+    "graphs": {
+        "ai_agent": "./app/agents/ai_analyze_jenkins.py:agent"
+    },
+    "env": "./env"
+}
