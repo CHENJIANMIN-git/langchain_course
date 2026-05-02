@@ -4,8 +4,8 @@ from langchain.agents import create_agent
 from langchain_core.tools import tool
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings
 from src.jenkins_auto_review import *
+import src.jenkins_auto_review as _jenkins_mod
 import os
 import pandas as pd
 from pathlib import Path
@@ -18,20 +18,7 @@ load_dotenv()
 
 class ExcelKnowledgeBase:
     def __init__(self, *, index_dir: str | None = None):
-        # 初始化嵌入模型 (使用开源中文模型，也可以换成 OpenAIEmbeddings)
-        self.embeddings = OpenAIEmbeddings(
-                                    model="text-embedding-v3",
-                                    base_url=os.getenv("DASHSCOPE_BASE_URL"),
-                                    api_key=os.getenv("DASHSCOPE_API_KEY"),
-                                    # DashScope OpenAI-compat embeddings 不接受 token 数组输入；
-                                    # 关闭长度检查可以确保始终传入 str/list[str]
-                                    check_embedding_ctx_length=False,
-                                    # DashScope embeddings 对 input 列表长度有上限（常见为 <=10）
-                                    chunk_size=10,
-                                    timeout=60,
-                                    max_retries=6)
-        # Windows 环境经常缺 `faiss`/`chromadb` 依赖。
-        # 为了避免安装依赖，这里采用轻量检索：构建 chunks 列表 + 关键词/相似度 TopK。
+        # 轻量检索：chunks + 关键词/相似度 TopK（不依赖 faiss/chromadb）
         self._rows: list[tuple[str, dict]] | None = None
         self._source_fingerprint: str | None = None
         self.index_dir = Path(index_dir or Path(__file__).parent / ".kb_cache").resolve()
@@ -98,7 +85,7 @@ class ExcelKnowledgeBase:
 
 
     def search(self, query, k=3):
-        """检索最相关的片段"""
+        """检索最相关的片段，优先匹配日期工作表"""
         if not self._rows:
             return "知识库未初始化"
 
@@ -111,7 +98,6 @@ class ExcelKnowledgeBase:
             return {p.lower() for p in parts if p}
 
         q_tokens = tokenize(q)
-
         scored: list[tuple[float, str, dict]] = []
         for text, meta in self._rows:
             d = text or ""
@@ -119,7 +105,13 @@ class ExcelKnowledgeBase:
             overlap = len(q_tokens & d_tokens)
             sim = SequenceMatcher(None, q.lower(), d.lower()).ratio()
             score = overlap * 1.0 + sim * 0.5
-            if score > 0:
+
+            sheet = meta.get("sheet", "").lower()
+            if sheet and any(kw in sheet for kw in q_tokens):
+                score += 5.0  # 给工作表日期匹配极高权重，确保优先返回
+
+            # 过滤掉分数过低的噪音数据
+            if score > 0.1:
                 scored.append((score, d, meta))
 
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -136,32 +128,120 @@ class ExcelKnowledgeBase:
         return "\n\n--- 分隔线 ---\n\n".join(parts)
 
 
-experience_reader = ExperienceFileReader(False)
-excel = ExcelCaseReader(False)
-ai_excel = AiExcelCaseReader(False)
-excel_knowledge_base = ExcelKnowledgeBase()
+_JENKINS_SRC_DIR = Path(_jenkins_mod.__file__).resolve().parent
+
+
+def _experience_xlsx_path() -> str:
+    """仅解析路径，不打开工作簿（避免 graph import 阶段读大 Excel）。"""
+    return str(_JENKINS_SRC_DIR / _jenkins_mod.EXPERIENCE_FILE_NAME)
+
+
+def _case_analyze_xlsx_path() -> str:
+    return str(_JENKINS_SRC_DIR / _jenkins_mod.EXCEL_NAME)
+
+
+_ai_excel_reader: AiExcelCaseReader | None = None
+
+
+def _get_ai_excel_reader() -> AiExcelCaseReader:
+    global _ai_excel_reader
+    if _ai_excel_reader is None:
+        _ai_excel_reader = AiExcelCaseReader(False)
+    return _ai_excel_reader
+
+
+_jenkins_review_kb = ExcelKnowledgeBase()
+_case_analyze_kb = ExcelKnowledgeBase()
+
+
+def _df_cell_str(v) -> str:
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    s = str(v)
+    if s.lower() in {"nan", "none", "nat"}:
+        return ""
+    return s.strip()
+
 
 # 2.工具
 @tool
-def search_excel_knowledge_base(query: str) -> str:
+def search_excel_knowledge_base(query: str, k: int = 5) -> str:
     """
-    用于查询jenkins review工作记录表的历史数据或背景信息。
-    输入是问题或关键词，返回相关的表格片段。
+    检索「jenkins review 工作记录表」中的历史记录（按 sheet/行拼接的文本）。
+    请传入 case 名片段、fail_reason 片段、root_cause 关键词或日期 sheet 名等，可多轮换关键词检索。
+    k: 返回最相关的片段条数（默认 5）。
     """
-    # 懒加载：避免 graph 启动时就全量建索引失败/过慢
-    excel_knowledge_base.ensure_loaded(experience_reader.filename)
-    return excel_knowledge_base.search(query)
+    _jenkins_review_kb.ensure_loaded(_experience_xlsx_path())
+    return _jenkins_review_kb.search(query, k=k)
+
+
+@tool
+def read_case_analyze_chunk(
+    start_row: int = 0,
+    max_rows: int = 25,
+    sheet: int | str = 0,
+) -> str:
+    """
+    分段读取 case_analyze_new.xlsx（默认第一个工作表），避免一次加载过大。
+    - start_row: 从第几行开始（0 起，含表头时 0 为表头行）
+    - max_rows: 最多读取多少行
+    - sheet: 工作表索引或名称，默认 0（主表）
+    """
+    path = _case_analyze_xlsx_path()
+    df = pd.read_excel(path, sheet_name=sheet)
+    end = start_row + max(max_rows, 1)
+    chunk = df.iloc[start_row:end]
+    header = f"[case_analyze_new] sheet={sheet!r} 行 {start_row} ~ {end - 1}\n\n"
+    return header + chunk.to_string(index=False)
+
+
+@tool
+def search_case_analyze_cases(keyword: str, max_matches: int = 15, sheet: int | str = 0) -> str:
+    """
+    在 case_analyze_new.xlsx 指定工作表中，查找任意列包含关键字的行（不区分大小写）。
+    适合按 case 标题、失败现象、日志片段等定位失败用例。
+    """
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return "keyword 不能为空"
+    path = _case_analyze_xlsx_path()
+    df = pd.read_excel(path, sheet_name=sheet)
+
+    def row_hits(r) -> bool:
+        for v in r:
+            cell = _df_cell_str(v).lower()
+            if cell and kw in cell:
+                return True
+        return False
+
+    mask = df.apply(row_hits, axis=1)
+    hit = df.loc[mask].head(max_matches)
+    if hit.empty:
+        return f"未在 case_analyze_new（sheet={sheet!r}）中找到包含「{keyword}」的行"
+    return f"[case_analyze_new] 共命中至多 {max_matches} 行\n\n" + hit.to_string(index=False)
+
+
+@tool
+def search_case_analyze_similar(query: str, k: int = 6) -> str:
+    """
+    在 case_analyze_new 全表（按行切块）上做轻量相似检索，适合「描述模糊」时找相近失败行。
+    """
+    _case_analyze_kb.ensure_loaded(_case_analyze_xlsx_path())
+    return _case_analyze_kb.search(query, k=k)
 
 
 @tool
 def get_experience_file_name():
     """拿到jenkins review工作记录表的路径"""
-    return experience_reader.filename
+    return _experience_xlsx_path()
 
 @tool
 def get_excel_file_name():
     """拿到case_analyze_new的路径"""
-    return excel.filename
+    return _case_analyze_xlsx_path()
 
 # @tool
 # def read_value(row,col):
@@ -181,9 +261,10 @@ def write_value(row: int, col: int, value: str) -> str:
         raise ValueError("行/列号不能为负")
     
     # 写入逻辑
-    filename = ai_excel.filename
-    ai_excel._write_value(row, col, value)
-    ai_excel._save_excel(filename)
+    ai = _get_ai_excel_reader()
+    filename = ai.filename
+    ai._write_value(row, col, value)
+    ai._save_excel(filename)
 
 
 # @tool
@@ -231,31 +312,37 @@ model = init_chat_model(
 
 # 4.Agent系统提示词
 system_prompt = """
-你是专业的 Excel 自动化分析师。
+你是专业的 Jenkins / 测试失败分析助手。
 
-你拥有一个强大的知识库检索工具 `search_excel_knowledge_base`。
-当用户的问题涉及历史数据、复杂的背景信息或大文件内容时：
-1. 必须先调用 `search_excel_knowledge_base` 获取相关信息。
-2. 基于检索到的表格信息进行分析。
-3. 不要编造数据。
+## 数据来源（必须基于工具结果，禁止编造）
+1. **当前失败用例**：`case_analyze_new.xlsx`（列含义参考：case、qa、process、fail_reason、root_cause、comment）。
+2. **历史经验**：`jenkins review工作记录表`（多日期 sheet + 经验类 sheet），通过 `search_excel_knowledge_base` 检索。
 
-任务流程：
-1. 读取 case_analyze_new.xlsx
-2. 根据 root cause 列进行相似原因归类。
-3. 调用 save_ai_analyze_result 工具自动生成表格。
+## 推荐分析流程（对用户问「为什么失败 / 可能原因」时）
+1. 用 `read_case_analyze_chunk` 或 `search_case_analyze_cases` / `search_case_analyze_similar` 定位 **当前** 失败行，记下 **case 标题**、**fail_reason**（及已有 root_cause/comment 若有）。
+2. 用 **fail_reason 中的关键词、case 名中的 job/用例片段、Known issue 编号** 等，多次调用 `search_excel_knowledge_base` 拉取 **历史 sheet 中相近 case / 相近失败现象 / 相近 root_cause**。
+3. 综合「当前表中的失败描述」与「历史记录中的 root_cause / 结论」，用中文说明：
+   - 最可能的失败原因（分点，可写「高/中/低」置信度）；
+   - 与历史哪类问题最像、依据是什么；
+   - 若信息不足，明确写出缺什么数据、建议再查什么关键词。
+4. 若用户要求写入 `ai_analyze.xlsx` 等输出表，再使用 `write_value`；仅分析时不必写表。
 
-输出要求：
-- 思考过程用中文
-- 写入 Excel 内容必须用英文
-
+## 输出要求
+- 推理与结论说明用 **中文**。
+- 引用工具返回中的 case/原文时请简短摘录，避免超长复述。
 """
 
 # 5.创建Agent
 agent = create_agent(
     model=model,  # 模型
-    tools=[search_excel_knowledge_base,
-           get_excel_file_name,
-           get_experience_file_name,
-           write_value],  # 工具
-    system_prompt=system_prompt  # 系统提示词
+    tools=[
+        read_case_analyze_chunk,
+        search_case_analyze_cases,
+        search_case_analyze_similar,
+        search_excel_knowledge_base,
+        get_excel_file_name,
+        get_experience_file_name,
+        write_value,
+    ],
+    system_prompt=system_prompt,
 )
