@@ -182,13 +182,13 @@ def search_excel_knowledge_base(query: str, k: int = 5) -> str:
 def read_case_analyze_chunk(
     start_row: int = 0,
     max_rows: int = 25,
-    sheet: int | str = 0,
+    sheet: int = 0,
 ) -> str:
     """
     分段读取 case_analyze_new.xlsx（默认第一个工作表），避免一次加载过大。
     - start_row: 从第几行开始（0 起，含表头时 0 为表头行）
     - max_rows: 最多读取多少行
-    - sheet: 工作表索引或名称，默认 0（主表）
+    - sheet: 工作表索引（必须传入整数，0 代表第一个表，禁止传入字符串 '0'）
     """
     path = _case_analyze_xlsx_path()
     df = pd.read_excel(path, sheet_name=sheet)
@@ -301,7 +301,7 @@ def write_value(row: int, col: int, value: str) -> str:
 
 # 3.多模态模型
 model = init_chat_model(
-    model="qwen3.5-omni-plus",
+    model="qwen3.5-omni-flash",
     model_provider="openai",
     base_url=os.getenv("DASHSCOPE_BASE_URL"),
     api_key=os.getenv("DASHSCOPE_API_KEY"),
