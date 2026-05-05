@@ -85,7 +85,14 @@ class ExcelKnowledgeBase:
 
 
     def search(self, query, k=3):
-        """检索最相关的片段，优先匹配日期工作表"""
+        """
+        轻量「相似检索」：在已建好的文本块列表 `_rows` 里找与 query 最相关的若干条。
+
+        思路（不是向量库，不调用 embedding）：
+        1）把 query 和每条文档都拆成「词元集合」（英文数字串 + 连续中文）；
+        2）用「词元交集数量」衡量关键词重合；用「整串字符相似度」补充模糊匹配；
+        3）若 Excel 工作表名里出现了 query 里的词（例如日期 20260313），大幅加分，优先返回该 sheet 下的行。
+        """
         if not self._rows:
             return "知识库未初始化"
 
@@ -94,31 +101,42 @@ class ExcelKnowledgeBase:
             return "查询不能为空"
 
         def tokenize(text: str) -> set[str]:
+            # 拆成若干 token：如 lte-stack-6、KPI、3849、已知问题 等，便于算「有没有共同词」
             parts = re.findall(r"[A-Za-z0-9_-]+|[\u4e00-\u9fff]+", text)
             return {p.lower() for p in parts if p}
 
+        # 用户问题对应的 token 集合
         q_tokens = tokenize(q)
+        # 每条 (分数, 文本内容, 元数据) 元数据里通常有 sheet、row_index
         scored: list[tuple[float, str, dict]] = []
+
         for text, meta in self._rows:
             d = text or ""
             d_tokens = tokenize(d)
+
+            # 关键词重合：共同 token 越多，说明越「对题」
             overlap = len(q_tokens & d_tokens)
+            # 整段字符的相似比例（0~1），能兜住拼写略不同、编号格式不同等情况
             sim = SequenceMatcher(None, q.lower(), d.lower()).ratio()
+            # 交集权重 1.0，相似度权重 0.5，两者相加作为基础分
             score = overlap * 1.0 + sim * 0.5
 
+            # Jenkins 表按「日期」分 sheet 时：用户 query 里若含 20260313 等，sheet 名命中则强加分，优先出该天的记录
             sheet = meta.get("sheet", "").lower()
             if sheet and any(kw in sheet for kw in q_tokens):
-                score += 5.0  # 给工作表日期匹配极高权重，确保优先返回
+                score += 5.0
 
-            # 过滤掉分数过低的噪音数据
+            # 去掉几乎无关的片段，减少噪声（只有标点或极短重合会低于阈值）
             if score > 0.1:
                 scored.append((score, d, meta))
 
+        # 分数从高到低排序，取前 k 条
         scored.sort(key=lambda x: x[0], reverse=True)
         top = scored[: max(1, int(k))]
         if not top:
             return "未检索到相关内容"
 
+        # 拼成一段可读文本返回给模型；前缀带上 sheet/行号/分数，方便溯源
         parts: list[str] = []
         for score, text, meta in top:
             prefix = ""
@@ -175,6 +193,7 @@ def search_excel_knowledge_base(query: str, k: int = 5) -> str:
     k: 返回最相关的片段条数（默认 5）。
     """
     _jenkins_review_kb.ensure_loaded(_experience_xlsx_path())
+    print(f"检索「jenkins review 工作记录表」中的历史记录：{query}")
     return _jenkins_review_kb.search(query, k=k)
 
 
@@ -230,6 +249,7 @@ def search_case_analyze_similar(query: str, k: int = 6) -> str:
     在 case_analyze_new 全表（按行切块）上做轻量相似检索，适合「描述模糊」时找相近失败行。
     """
     _case_analyze_kb.ensure_loaded(_case_analyze_xlsx_path())
+    print(f"在 case_analyze_new 全表（按行切块）上做轻量相似检索，适合「描述模糊」时找相近失败行：{query}")
     return _case_analyze_kb.search(query, k=k)
 
 
